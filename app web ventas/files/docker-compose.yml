@@ -1,0 +1,126 @@
+version: "3.8"
+
+services:
+
+  # ─────────────────────────────────────────
+  # TRAEFIK — API Gateway
+  # ─────────────────────────────────────────
+  traefik:
+    image: traefik:v3.0
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8080:8080"       # Dashboard (solo en desarrollo)
+    volumes:
+      - ./traefik.yml:/traefik.yml:ro
+      - ./letsencrypt:/letsencrypt
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    labels:
+      - "traefik.enable=true"
+
+      # Dashboard protegido con usuario y contraseña
+      - "traefik.http.routers.dashboard.rule=Host(`traefik.midominio.com`)"
+      - "traefik.http.routers.dashboard.entrypoints=websecure"
+      - "traefik.http.routers.dashboard.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.dashboard.service=api@internal"
+      - "traefik.http.routers.dashboard.middlewares=auth@docker"
+
+      # Usuario: admin | Contraseña: generada con htpasswd (ver README)
+      - "traefik.http.middlewares.auth.basicauth.users=admin:$$2y$$10$$REEMPLAZA_CON_TU_HASH"
+
+      # Redirección global HTTP → HTTPS
+      - "traefik.http.routers.http-catchall.rule=HostRegexp(`{host:.+}`)"
+      - "traefik.http.routers.http-catchall.entrypoints=web"
+      - "traefik.http.routers.http-catchall.middlewares=redirect-to-https@docker"
+      - "traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https"
+      - "traefik.http.middlewares.redirect-to-https.redirectscheme.permanent=true"
+
+    networks:
+      - gateway
+
+  # ─────────────────────────────────────────
+  # APP — Node.js Backend
+  # ─────────────────────────────────────────
+  app:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/saas_db
+      - REDIS_URL=redis://redis:6379
+      - JWT_SECRET=CAMBIA_ESTE_SECRETO_EN_PRODUCCION
+    depends_on:
+      - db
+      - redis
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.app.rule=Host(`midominio.com`)"
+      - "traefik.http.routers.app.entrypoints=websecure"
+      - "traefik.http.routers.app.tls.certresolver=letsencrypt"
+      - "traefik.http.services.app.loadbalancer.server.port=3000"
+
+      # Middlewares activos: rate limiting + CORS
+      - "traefik.http.routers.app.middlewares=ratelimit@docker,cors@docker"
+
+      # Rate limiting: 50 req/s por IP, ráfagas de hasta 100
+      - "traefik.http.middlewares.ratelimit.ratelimit.average=50"
+      - "traefik.http.middlewares.ratelimit.ratelimit.burst=100"
+      - "traefik.http.middlewares.ratelimit.ratelimit.period=1s"
+
+      # CORS
+      - "traefik.http.middlewares.cors.headers.accesscontrolallowmethods=GET,POST,PUT,DELETE,OPTIONS"
+      - "traefik.http.middlewares.cors.headers.accesscontrolallowheaders=Content-Type,Authorization"
+      - "traefik.http.middlewares.cors.headers.accesscontrolalloworiginlist=https://midominio.com,https://app.midominio.com"
+      - "traefik.http.middlewares.cors.headers.accesscontrolmaxage=100"
+      - "traefik.http.middlewares.cors.headers.addvaryheader=true"
+
+    networks:
+      - gateway
+      - internal
+
+  # ─────────────────────────────────────────
+  # BASE DE DATOS — PostgreSQL
+  # ─────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres      # <-- cambia en producción
+      - POSTGRES_DB=saas_db
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    networks:
+      - internal
+
+  # ─────────────────────────────────────────
+  # CACHÉ — Redis
+  # ─────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+
+# ─────────────────────────────────────────
+# REDES
+# ─────────────────────────────────────────
+networks:
+  gateway:
+    external: false   # red pública (Traefik ↔ App)
+  internal:
+    external: false   # red privada (App ↔ DB ↔ Redis)
+
+# ─────────────────────────────────────────
+# VOLÚMENES
+# ─────────────────────────────────────────
+volumes:
+  db_data:
+  redis_data:
